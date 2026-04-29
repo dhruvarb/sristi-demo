@@ -1,4 +1,5 @@
 import datetime
+import requests
 from db.mongo import db
 from utils.constants import (
     START_REG, IDLE, SELECT_RESOURCE, SELECT_ISSUE_TYPE, 
@@ -125,12 +126,49 @@ def process_message(user_id: str, message: str, user_name: str = "User"):
             return {"messages": ["Enter specific address details:"], "options": [BTN_CANCEL]}
 
     elif state == ENTER_PINCODE:
-        temp_data["pincode"] = message
+        pin = message.strip()
+        if not pin.isdigit() or len(pin) != 6:
+            return {"messages": ["Please enter a valid 6-digit pincode."], "options": [BTN_CANCEL]}
+
+        try:
+            response = requests.get(
+                f"https://api.postalpincode.in/pincode/{pin}",
+                timeout=10,
+                headers={"User-Agent": "EcoTrack-App/1.0"},
+            )
+            data = response.json()
+            if not data or data[0].get("Status") != "Success":
+                return {"messages": [f"Invalid pincode: {pin}. Please try again."], "options": [BTN_CANCEL]}
+
+            post_offices = [po.get("Name") for po in (data[0].get("PostOffice") or []) if po.get("Name")]
+            if not post_offices:
+                return {"messages": [f"No locality found for pincode {pin}. Please try another pincode."], "options": [BTN_CANCEL]}
+
+            temp_data["pincode"] = pin
+            temp_data["post_offices"] = post_offices
+            db.update_user(user_id, {"state": SELECT_POST_OFFICE, "temp_data": temp_data})
+            return {
+                "messages": [f"Pincode {pin} validated. Please select your locality:"],
+                "options": post_offices + [BTN_CANCEL]
+            }
+        except requests.exceptions.Timeout:
+            return {"messages": ["Verification service timed out. Please try again."], "options": [BTN_CANCEL]}
+        except Exception:
+            return {"messages": ["Could not validate pincode right now. Please try again."], "options": [BTN_CANCEL]}
+
+    elif state == SELECT_POST_OFFICE:
+        post_offices = temp_data.get("post_offices", [])
+        if message not in post_offices:
+            return {"messages": ["Please select a locality from the list."], "options": post_offices + [BTN_CANCEL]}
+
+        temp_data["locality"] = message
         db.update_user(user_id, {"state": ENTER_LANDMARK, "temp_data": temp_data})
         return {"messages": ["Type landmark details (e.g., Main gate):"], "options": [BTN_CANCEL]}
 
     elif state == ENTER_LANDMARK:
         temp_data["landmark"] = message
+        if temp_data.get("locality"):
+            temp_data["location"] = f"{temp_data['locality']}, Near {message}"
         db.update_user(user_id, {"state": CONFIRM_LOC_SAVE, "temp_data": temp_data})
         return {"messages": ["Save these location sequences for future tasks?"], "options": [BTN_YES, "❌ Skip"]}
 

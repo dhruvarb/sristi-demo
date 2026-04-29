@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import axios from 'axios';
 import { 
   LayoutDashboard, 
@@ -38,7 +38,7 @@ import {
 } from 'recharts';
 import { motion, AnimatePresence } from 'framer-motion';
 
-const API_BASE = 'http://localhost:8008/api';
+const API_BASE = 'http://localhost:8010/api';
 
 // Staff Data with Multi-tier Roles
 const STAFF_LIST = [
@@ -68,6 +68,8 @@ const App = () => {
   const [hotspots, setHotspots] = useState([]);
   const [selectedAreaId, setSelectedAreaId] = useState(null);
   const [areaStats, setAreaStats] = useState(null);
+  const [page, setPage] = useState(1);
+  const [debouncedSearch, setDebouncedSearch] = useState('');
 
   // Sync selectedDept with current user's department
   useEffect(() => {
@@ -78,6 +80,11 @@ const App = () => {
     }
   }, [currentUser]);
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchQuery.trim()), 250);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
   const fetchData = useCallback(async () => {
     try {
       const params = new URLSearchParams();
@@ -86,14 +93,17 @@ const App = () => {
       if (deptToFilter) params.append('dept', deptToFilter.toLowerCase());
       if (selectedStatus) params.append('status', selectedStatus);
       if (activeTab === 'delayed') params.append('delayed', 'true');
-      if (searchQuery) params.append('search', searchQuery);
-      
+      if (debouncedSearch) params.append('search', debouncedSearch);
+      params.append('page', page);
+
+      const shouldLoadSupport = currentUser.role === 'admin' && activeTab === 'help';
+      const shouldLoadNudges = !!currentUser.dept && activeTab === 'messages';
       const [overviewRes, reportsRes, areasRes, nudgesRes, supportRes] = await Promise.all([
         axios.get(`${API_BASE}/overview`),
         axios.get(`${API_BASE}/reports`, { params }),
         axios.get(`${API_BASE}/areas`),
-        currentUser.dept ? axios.get(`${API_BASE}/nudges`, { params: { dept: currentUser.dept.toLowerCase() } }) : Promise.resolve({ data: [] }),
-        currentUser.role === 'admin' ? axios.get(`${API_BASE}/support`) : Promise.resolve({ data: [] })
+        shouldLoadNudges ? axios.get(`${API_BASE}/nudges`, { params: { dept: currentUser.dept.toLowerCase() } }) : Promise.resolve({ data: [] }),
+        shouldLoadSupport ? axios.get(`${API_BASE}/support`) : Promise.resolve({ data: [] })
       ]);
       setStats(overviewRes.data);
       setReports(reportsRes.data);
@@ -105,7 +115,12 @@ const App = () => {
     } catch (err) {
       console.error("Fetch error:", err);
     }
-  }, [selectedDept, selectedStatus, currentUser, selectedAreaId, activeTab, searchQuery]);
+  }, [selectedDept, selectedStatus, currentUser, activeTab, debouncedSearch, page, selectedAreaId]);
+
+  // Reset page to 1 when filters change
+  useEffect(() => {
+    setPage(1);
+  }, [selectedDept, selectedStatus, debouncedSearch, activeTab]);
 
   const fetchAreaStats = useCallback(async () => {
     if (!selectedAreaId) return;
@@ -123,13 +138,18 @@ const App = () => {
 
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, 10000);
+    const interval = setInterval(fetchData, 30000);
     return () => clearInterval(interval);
   }, [fetchData]);
 
   useEffect(() => {
     fetchAreaStats();
   }, [fetchAreaStats]);
+
+  const filteredSupportRequests = useMemo(
+    () => supportRequests.filter(req => supportTab === 'active' ? req.status === 'Pending' : req.status === 'Resolved'),
+    [supportRequests, supportTab]
+  );
 
   const handleIdentityChange = (newIdentity) => {
     console.log("Switching identity to:", newIdentity.name);
@@ -180,12 +200,7 @@ const App = () => {
     }
   };
 
-  useEffect(() => {
-    if (currentUser.role !== 'admin') {
-      const interval = setInterval(fetchData, 10000); // Poll every 10s for staff/head
-      return () => clearInterval(interval);
-    }
-  }, [currentUser, fetchData]);
+  // Removed duplicate polling interval — single 30s interval above handles all roles
 
   const SidebarItem = ({ id, icon: Icon, label, badge }) => (
     <button 
@@ -545,6 +560,26 @@ const App = () => {
                         </div>
                       )}
                     </div>
+
+                    <div className="flex justify-center items-center gap-4 mt-8">
+                      <button 
+                        onClick={() => setPage(prev => Math.max(1, prev - 1))}
+                        disabled={page === 1}
+                        className="px-4 py-2 bg-slate-900 text-slate-300 rounded-lg hover:bg-slate-800 disabled:opacity-50 text-sm font-bold border border-slate-800 cursor-pointer transition-colors"
+                      >
+                        Previous Page
+                      </button>
+                      <span className="px-4 py-2 text-xs font-bold text-slate-400 bg-slate-900/50 border border-slate-800/50 rounded-lg">
+                        Page {page}
+                      </span>
+                      <button 
+                        onClick={() => setPage(prev => prev + 1)}
+                        disabled={reports.length < 10}
+                        className="px-4 py-2 bg-slate-900 text-slate-300 rounded-lg hover:bg-slate-800 disabled:opacity-50 text-sm font-bold border border-slate-800 cursor-pointer transition-colors"
+                      >
+                        Next Page
+                      </button>
+                    </div>
                   </div>
                 </motion.div>
               )}
@@ -828,9 +863,7 @@ const App = () => {
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 max-w-4xl">
-                    {supportRequests
-                      .filter(req => supportTab === 'active' ? req.status === 'Pending' : req.status === 'Resolved')
-                      .map((req) => (
+                    {filteredSupportRequests.map((req) => (
                       <div key={req._id} className="p-6 rounded-2xl border border-slate-800 bg-slate-900/40 hover:border-emerald-500/30 transition-all group">
                         <div className="flex justify-between items-start mb-4">
                           <div className="flex items-center gap-3">
@@ -865,7 +898,7 @@ const App = () => {
                         </div>
                       </div>
                     ))}
-                    {supportRequests.filter(req => supportTab === 'active' ? req.status === 'Pending' : req.status === 'Resolved').length === 0 && (
+                    {filteredSupportRequests.length === 0 && (
                       <div className="py-20 rounded-2xl border border-slate-800 border-dashed bg-slate-900/20 flex flex-col items-center justify-center text-slate-600">
                         <HelpCircle size={40} className="mb-4 opacity-20" />
                         <p className="text-sm font-bold">No {supportTab} help requests from citizens.</p>

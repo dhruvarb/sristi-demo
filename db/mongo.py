@@ -1,4 +1,4 @@
-from pymongo import MongoClient
+from pymongo import MongoClient, ASCENDING, DESCENDING
 import config
 from utils.errors import DatabaseError
 import logging
@@ -10,7 +10,11 @@ class Database:
         try:
             self.client = MongoClient(
                 config.MONGO_URI, 
-                serverSelectionTimeoutMS=5000, 
+                serverSelectionTimeoutMS=15000,
+                connectTimeoutMS=10000,
+                socketTimeoutMS=10000,
+                retryWrites=True,
+                retryReads=True,
                 tlsAllowInvalidCertificates=True
             )
             self.db = self.client[config.DB_NAME]
@@ -23,12 +27,27 @@ class Database:
             self.staff = self.db["staff"]
             self.scores = self.db["scores"]
             
-            # Check connection
-            self.client.server_info()
+            # Lazy connection — don't crash on startup if Atlas is mid-election
+            try:
+                self.client.server_info()
+                self._ensure_indexes()
+                print("[OK] MongoDB connected successfully")
+            except Exception:
+                print("[WARN] MongoDB lazy mode - will connect on first query")
         except Exception as e:
             print(f"DATABASE CONNECTION ERROR: {e}")
             logger.error(f"Failed to connect to MongoDB: {e}")
             raise DatabaseError(f"Database connection failed: {e}")
+
+    def _ensure_indexes(self):
+        self.users.create_index([("user_id", ASCENDING)], unique=True)
+        self.reports.create_index([("timestamp", DESCENDING)])
+        self.reports.create_index([("status", ASCENDING), ("timestamp", DESCENDING)])
+        self.reports.create_index([("topic_id", ASCENDING), ("status", ASCENDING), ("timestamp", DESCENDING)])
+        self.reports.create_index([("area_id", ASCENDING), ("status", ASCENDING), ("timestamp", DESCENDING)])
+        self.reports.create_index([("report_id", ASCENDING)], unique=True, sparse=True)
+        self.nudges.create_index([("dept_id", ASCENDING), ("timestamp", DESCENDING)])
+        self.db["support_requests"].create_index([("status", ASCENDING), ("timestamp", DESCENDING)])
 
     def safe_execute(func):
         """Decorator to wrap database operations with error handling"""
@@ -76,8 +95,10 @@ class Database:
     @safe_execute
     def add_or_increment_report(self, report_data):
         import datetime
-        
-        # Search criteria for "same" issue
+        import random
+        import string
+
+        now = datetime.datetime.now()
         query = {
             "pincode": report_data.get("pincode"),
             "locality": report_data.get("locality"),
@@ -85,22 +106,23 @@ class Database:
             "issue_type": report_data.get("issue_type"),
             "status": "Open"
         }
-        
-        existing = self.reports.find_one(query)
-        if existing:
-            # Increment frequency and update timestamp
-            return self.reports.update_one(
-                {"_id": existing["_id"]},
-                {
-                    "$inc": {"frequency": 1},
-                    "$set": {"last_updated": datetime.datetime.now()}
-                }
-            )
-        else:
-            # Add new report with frequency 1
-            report_data["frequency"] = 1
-            report_data["last_updated"] = datetime.datetime.now()
-            return self.add_report(report_data)
+
+        report_data.setdefault("frequency", 1)
+        report_data.setdefault("last_updated", now)
+        if "report_id" not in report_data:
+            month = now.strftime("%m")
+            suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=4))
+            report_data["report_id"] = f"ET-{month}{suffix}"
+
+        return self.reports.update_one(
+            query,
+            {
+                "$inc": {"frequency": 1},
+                "$set": {"last_updated": now},
+                "$setOnInsert": report_data
+            },
+            upsert=True
+        )
 
     @safe_execute
     def get_open_reports(self, area_id):

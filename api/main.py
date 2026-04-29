@@ -36,47 +36,78 @@ from fastapi.responses import JSONResponse
 async def get_overview():
     try:
         now = datetime.datetime.now()
-        
-        # 7-day historical data
-        historical = []
-        for i in range(7):
-            day = now - datetime.timedelta(days=6-i)
-            start = day.replace(hour=0, minute=0, second=0, microsecond=0)
-            end = day.replace(hour=23, minute=59, second=59, microsecond=999999)
-            count = db.reports.count_documents({"timestamp": {"$gte": start, "$lte": end}})
-            historical.append({"name": day.strftime("%a").upper(), "value": count})
-
-        # Departmental efficiency
-        def get_eff(topic_id):
-            total = db.reports.count_documents({"topic_id": topic_id})
-            resolved = db.reports.count_documents({"topic_id": topic_id, "status": "Resolved"})
-            return round((resolved / total * 100), 1) if total > 0 else 0
 
         threshold = now - datetime.timedelta(hours=24)
+        start_7d = (now - datetime.timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+        overview_agg = list(db.reports.aggregate([
+            {"$facet": {
+                "totals": [
+                    {"$group": {
+                        "_id": None,
+                        "total_reports": {"$sum": 1},
+                        "pending": {"$sum": {"$cond": [{"$eq": ["$status", "Open"]}, 1, 0]}},
+                        "resolved": {"$sum": {"$cond": [{"$eq": ["$status", "Resolved"]}, 1, 0]}},
+                        "delayed": {"$sum": {"$cond": [{"$and": [{"$eq": ["$status", "Open"]}, {"$lt": ["$timestamp", threshold]}]}, 1, 0]}}
+                    }}
+                ],
+                "by_topic": [
+                    {"$group": {
+                        "_id": "$topic_id",
+                        "total": {"$sum": 1},
+                        "resolved": {"$sum": {"$cond": [{"$eq": ["$status", "Resolved"]}, 1, 0]}},
+                        "pending": {"$sum": {"$cond": [{"$eq": ["$status", "Open"]}, 1, 0]}},
+                        "delayed": {"$sum": {"$cond": [{"$and": [{"$eq": ["$status", "Open"]}, {"$lt": ["$timestamp", threshold]}]}, 1, 0]}}
+                    }}
+                ],
+                "historical": [
+                    {"$match": {"timestamp": {"$gte": start_7d}}},
+                    {"$group": {
+                        "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
+                        "count": {"$sum": 1}
+                    }}
+                ]
+            }}
+        ]))
+        facet = overview_agg[0] if overview_agg else {}
+        totals = (facet.get("totals") or [{}])[0]
+        topic_map = {row["_id"]: row for row in facet.get("by_topic", [])}
+        hist_map = {row["_id"]: row["count"] for row in facet.get("historical", [])}
+        historical = []
+        for i in range(7):
+            day = now - datetime.timedelta(days=6 - i)
+            key = day.strftime("%Y-%m-%d")
+            historical.append({"name": day.strftime("%a").upper(), "value": hist_map.get(key, 0)})
+
+        def eff(topic_id):
+            row = topic_map.get(topic_id, {})
+            total = row.get("total", 0)
+            resolved = row.get("resolved", 0)
+            return round((resolved / total * 100), 1) if total > 0 else 0
 
         return {
             "stats": {
                 "users": db.users.count_documents({}),
-                "total_reports": db.reports.count_documents({}),
-                "pending": db.reports.count_documents({"status": "Open"}),
-                "resolved": db.reports.count_documents({"status": "Resolved"}),
-                "delayed": db.reports.count_documents({"status": "Open", "timestamp": {"$lt": threshold}}),
+                "total_reports": totals.get("total_reports", 0),
+                "pending": totals.get("pending", 0),
+                "resolved": totals.get("resolved", 0),
+                "delayed": totals.get("delayed", 0),
                 "eco_score": 84,
             },
             "dept_pending": {
-                "electrical": db.reports.count_documents({"topic_id": "electricity_id", "status": "Open"}),
-                "water": db.reports.count_documents({"topic_id": "water_id", "status": "Open"}),
-                "sewage": db.reports.count_documents({"topic_id": "sewage_id", "status": "Open"}),
+                "electrical": topic_map.get("electricity_id", {}).get("pending", 0),
+                "water": topic_map.get("water_id", {}).get("pending", 0),
+                "sewage": topic_map.get("sewage_id", {}).get("pending", 0),
             },
             "dept_delayed": {
-                "electrical": db.reports.count_documents({"topic_id": "electricity_id", "status": "Open", "timestamp": {"$lt": threshold}}),
-                "water": db.reports.count_documents({"topic_id": "water_id", "status": "Open", "timestamp": {"$lt": threshold}}),
-                "sewage": db.reports.count_documents({"topic_id": "sewage_id", "status": "Open", "timestamp": {"$lt": threshold}}),
+                "electrical": topic_map.get("electricity_id", {}).get("delayed", 0),
+                "water": topic_map.get("water_id", {}).get("delayed", 0),
+                "sewage": topic_map.get("sewage_id", {}).get("delayed", 0),
             },
             "efficiency": {
-                "electrical": get_eff("electricity_id"),
-                "water": get_eff("water_id"),
-                "sewage": get_eff("sewage_id"),
+                "electrical": eff("electricity_id"),
+                "water": eff("water_id"),
+                "sewage": eff("sewage_id"),
             },
             "historical_data": historical
         }
@@ -100,7 +131,11 @@ async def get_reports(dept: str = None, status: str = None, delayed: bool = Fals
         query["status"] = "Open"
         query["timestamp"] = {"$lt": threshold}
     
-    reports = list(db.reports.find(query).sort("timestamp", -1).limit(50))
+    projection = {
+        "_id": 1, "report_id": 1, "user_id": 1, "area_id": 1, "topic_id": 1,
+        "issue_type": 1, "location": 1, "status": 1, "timestamp": 1, "resolved_at": 1
+    }
+    reports = list(db.reports.find(query, projection).sort("timestamp", -1).limit(50))
     for r in reports:
         r["_id"] = str(r["_id"])
         if isinstance(r.get("timestamp"), datetime.datetime):

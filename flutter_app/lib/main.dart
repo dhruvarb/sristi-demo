@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -48,9 +51,16 @@ class _ChatScreenState extends State<ChatScreen> {
   List<String> _options = [];
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final http.Client _httpClient = http.Client();
   
   String _userId = '';
   bool _isLoading = true;
+
+  String get _backendUrl {
+    if (kIsWeb) return 'http://localhost:8010/api/chat';
+    if (Platform.isAndroid) return 'http://10.0.2.2:8010/api/chat';
+    return 'http://localhost:8010/api/chat';
+  }
 
   @override
   void initState() {
@@ -86,18 +96,25 @@ class _ChatScreenState extends State<ChatScreen> {
       _textController.clear();
     }
 
-    try {
-      // Switched to localhost for Flutter Web to bypass all device issues
-      const backendUrl = 'http://localhost:8008/api/chat';
-      
-      final response = await http.post(
-        Uri.parse(backendUrl),
+    Future<http.Response> postChat() {
+      return _httpClient.post(
+        Uri.parse(_backendUrl),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'user_id': _userId,
           'message': text,
         }),
-      );
+      ).timeout(const Duration(seconds: 20));
+    }
+
+    try {
+      late http.Response response;
+      try {
+        response = await postChat();
+      } on TimeoutException {
+        // Retry once to absorb temporary backend/DB latency spikes.
+        response = await postChat();
+      }
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -118,6 +135,14 @@ class _ChatScreenState extends State<ChatScreen> {
     } catch (e) {
       _showError('Connection Error: $e');
     }
+  }
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    _scrollController.dispose();
+    _httpClient.close();
+    super.dispose();
   }
 
   void _showError(String error) {
